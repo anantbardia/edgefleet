@@ -38,7 +38,7 @@ ln -sf "$INSTALL_DIR/start-tunnel.sh" /usr/local/bin/starttunnel.sh
 ln -sf "$INSTALL_DIR/start-tunnel.sh" /usr/local/bin/start-tunnel.sh
 
 echo "[4/6] Updating Python packages..."
-"$INSTALL_DIR/.venv/bin/pip" install -r "$INSTALL_DIR/backend/requirements.txt"
+"$INSTALL_DIR/.venv/bin/pip" install --timeout 100 --retries 10 -r "$INSTALL_DIR/backend/requirements.txt"
 
 echo "[5/6] Running Alembic migrations as edgefleet user..."
 chown -R edgefleet:edgefleet "$INSTALL_DIR"

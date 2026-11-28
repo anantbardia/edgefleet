@@ -84,9 +84,10 @@ if [[ ! -d "$INSTALL_DIR/.venv" ]]; then
     python3 -m venv "$INSTALL_DIR/.venv"
 fi
 
-"$INSTALL_DIR/.venv/bin/pip" install --upgrade pip
+# Use PyPI with high timeout/retries to prevent piwheels.org stalls or dropped connections
+"$INSTALL_DIR/.venv/bin/pip" install --timeout 100 --retries 10 --upgrade pip || true
 if [[ -f "$INSTALL_DIR/backend/requirements.txt" ]]; then
-    "$INSTALL_DIR/.venv/bin/pip" install -r "$INSTALL_DIR/backend/requirements.txt"
+    "$INSTALL_DIR/.venv/bin/pip" install --timeout 100 --retries 10 -r "$INSTALL_DIR/backend/requirements.txt"
 else
     echo "Error: $INSTALL_DIR/backend/requirements.txt not found!" >&2
     exit 1
