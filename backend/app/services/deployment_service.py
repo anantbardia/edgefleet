@@ -37,6 +37,7 @@ class DeploymentService:
         self._worker_task: Optional[asyncio.Task] = None
         self._queue_lock = asyncio.Lock()
         self._running = False
+        self._in_flight_jobs: set[str] = set()
 
     def get_adapter_for_device(
         self, device: Device, job: Optional[DeploymentJob] = None
@@ -82,25 +83,27 @@ class DeploymentService:
         now = datetime.now(timezone.utc)
         job.state = target_state
         if details:
-            existing = job.progress_details or {}
+            existing = dict(job.progress_details or {})
             existing.update(details)
             job.progress_details = existing
+            if isinstance(details.get("verification_evidence"), dict):
+                job.verification_evidence = dict(details["verification_evidence"])
 
         if failure_reason:
             job.failure_reason = failure_reason
 
-        if new_state == "TRANSFERRING" and not job.started_at:
+        if target_state == "transferring" and not job.started_at:
             job.started_at = now
-        elif new_state in TERMINAL_STATES:
+        elif target_state in TERMINAL_STATES:
             job.completed_at = now
 
         # Add audit entry
         audit_entry = DeploymentAudit(
             deployment_id=job.id,
             timestamp=now,
-            event_type=f"STATE_CHANGE_{new_state}",
+            event_type=f"STATE_CHANGE_{target_state.upper()}",
             old_state=old_state,
-            new_state=new_state,
+            new_state=target_state,
             details=details or {},
         )
         db.add(audit_entry)
@@ -111,7 +114,7 @@ class DeploymentService:
         try:
             await ws_manager.broadcast_deployment(
                 deployment_id=str(job.id),
-                state=new_state,
+                state=target_state,
                 device_id=job.device_id,
                 details=details,
                 failure_reason=failure_reason,
@@ -127,7 +130,7 @@ class DeploymentService:
                 payload={
                     "deployment_id": str(job.id),
                     "old_state": old_state,
-                    "new_state": new_state,
+                    "new_state": target_state,
                     "device_id": job.device_id,
                     "target_version": job.target_version,
                 },
@@ -139,6 +142,14 @@ class DeploymentService:
 
     async def execute_job(self, job_id: str):
         """Execute a single deployment job through its target adapter."""
+        self._in_flight_jobs.add(job_id)
+        try:
+            await self._execute_job_inner(job_id)
+        finally:
+            self._in_flight_jobs.discard(job_id)
+
+    async def _execute_job_inner(self, job_id: str):
+        """Internal execution implementation for a single deployment job."""
         async with async_session_factory() as db:
             job_res = await db.execute(select(DeploymentJob).where(DeploymentJob.id == job_id))
             job = job_res.scalar_one_or_none()
@@ -227,7 +238,7 @@ class DeploymentService:
             .where(
                 DeploymentJob.rollout_id == rollout_id,
                 DeploymentJob.id != failed_job_id,
-                DeploymentJob.state == "QUEUED",
+                DeploymentJob.state.in_(["queued", "QUEUED"]),
             )
         )
         res = await db.execute(stmt)
@@ -239,7 +250,7 @@ class DeploymentService:
                 j,
                 "CANCELLED",
                 {"reason": f"Rollout aborted due to failure on prior job {failed_job_id}"},
-                f"Rollout aborted due to prior failure",
+                "Rollout aborted due to prior failure",
             )
         logger.warning("Cancelled %d subsequent jobs in rollout %s", len(remaining), rollout_id)
 
@@ -247,35 +258,69 @@ class DeploymentService:
         """Background queue processor that picks next QUEUED job sequentially."""
         while self._running:
             try:
-                async with async_session_factory() as db:
-                    # Check if there is already an active (non-terminal, non-queued) job
-                    non_active = list(TERMINAL_STATES) + ["queued", "QUEUED", "success", "failed", "cancelled", "recovery_required"]
-                    active_stmt = select(DeploymentJob).where(
-                        DeploymentJob.state.not_in(non_active)
-                    )
-                    active_res = await db.execute(active_stmt)
-                    active_job = active_res.scalar_one_or_none()
-
-                    if not active_job:
-                        # Pick next queued job (FIFO)
-                        next_stmt = (
-                            select(DeploymentJob)
-                            .where(DeploymentJob.state.in_(["queued", "QUEUED"]))
-                            .order_by(DeploymentJob.started_at.asc().nullsfirst(), DeploymentJob.id.asc())
-                            .limit(1)
+                if not self._in_flight_jobs:
+                    async with async_session_factory() as db:
+                        # Check if there is already an active (non-terminal, non-queued) job
+                        non_active = list(TERMINAL_STATES) + [s.upper() for s in TERMINAL_STATES] + ["queued", "QUEUED"]
+                        active_stmt = select(DeploymentJob).where(
+                            DeploymentJob.state.not_in(non_active)
                         )
-                        next_res = await db.execute(next_stmt)
-                        next_job = next_res.scalar_one_or_none()
+                        active_res = await db.execute(active_stmt)
+                        active_job = active_res.scalars().first()
 
-                        if next_job:
-                            logger.info("Starting deployment job %s for device %s", next_job.id, next_job.device_id)
-                            # Run job
-                            asyncio.create_task(self.execute_job(str(next_job.id)))
+                        if not active_job:
+                            # Pick next queued job (FIFO)
+                            next_stmt = (
+                                select(DeploymentJob)
+                                .where(DeploymentJob.state.in_(["queued", "QUEUED"]))
+                                .order_by(DeploymentJob.started_at.asc().nullsfirst(), DeploymentJob.id.asc())
+                                .limit(1)
+                            )
+                            next_res = await db.execute(next_stmt)
+                            next_job = next_res.scalars().first()
+
+                            if next_job and str(next_job.id) not in self._in_flight_jobs:
+                                job_id_str = str(next_job.id)
+                                self._in_flight_jobs.add(job_id_str)
+                                logger.info("Starting deployment job %s for device %s", job_id_str, next_job.device_id)
+                                asyncio.create_task(self.execute_job(job_id_str))
 
             except Exception as exc:
                 logger.error("Error in deployment queue loop: %s", exc)
 
             await asyncio.sleep(2.0)
+
+    async def reconcile_stale_jobs(self) -> int:
+        """Mark interrupted active deployments from prior runs as failed on startup."""
+        if self._in_flight_jobs:
+            return 0
+
+        non_active = list(TERMINAL_STATES) + [s.upper() for s in TERMINAL_STATES] + ["queued", "QUEUED"]
+        reconciled = 0
+        async with async_session_factory() as db:
+            stmt = select(DeploymentJob).where(DeploymentJob.state.not_in(non_active))
+            res = await db.execute(stmt)
+            stale_jobs = res.scalars().all()
+            for job in stale_jobs:
+                prior_state = (job.state or "").lower()
+                if prior_state in VALID_TRANSITIONS and "failed" in VALID_TRANSITIONS[prior_state]:
+                    await self.transition_state(
+                        db,
+                        job,
+                        "failed",
+                        {"interrupted_stage": prior_state},
+                        f"Deployment interrupted during '{prior_state}' by gateway restart",
+                    )
+                else:
+                    job.state = "failed"
+                    job.completed_at = datetime.now(timezone.utc)
+                    job.failure_reason = f"Deployment interrupted during '{prior_state}' by gateway restart"
+                    await db.commit()
+                reconciled += 1
+
+        if reconciled:
+            logger.warning("Reconciled %d stale deployment job(s) from prior gateway session", reconciled)
+        return reconciled
 
     def start_worker(self):
         """Start background queue worker."""

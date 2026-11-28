@@ -107,8 +107,10 @@ class ESP32SerialAdapter(BaseDeviceAdapter):
         is_simulation = settings.MOCK_MODE or not port_connected
 
         port_lock = get_port_lock(target_port)
+        from app.services.serial_bridge import serial_bridge
 
         async with port_lock:
+            await serial_bridge.pause_port(target_port)
             try:
                 # ── State: TRANSFERRING ──────────────────────────────────────────
                 await on_progress(
@@ -300,6 +302,8 @@ class ESP32SerialAdapter(BaseDeviceAdapter):
                 logger.exception("ESP32 serial deployment error: %s", exc)
                 await on_progress("FAILED", None, f"Serial flash error: {str(exc)}")
                 return False
+            finally:
+                serial_bridge.resume_port(target_port)
 
     async def cancel_deployment(self, job: DeploymentJob) -> bool:
         """Cancel an in-flight flashing process if possible."""

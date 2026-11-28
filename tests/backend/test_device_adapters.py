@@ -206,3 +206,51 @@ async def test_deployment_service_adapter_routing():
     )
     adapter_uno = deployment_service.get_adapter_for_device(uno)
     assert isinstance(adapter_uno, ArduinoUnoAdapter)
+
+
+@pytest.mark.asyncio
+async def test_arduino_adapter_pauses_serial_bridge_and_releases():
+    """Regression test: ArduinoUnoAdapter must pause & resume serial_bridge around flashing."""
+    from unittest.mock import AsyncMock, MagicMock, patch
+    from app.services.serial_bridge import serial_bridge
+
+    release = FirmwareRelease(
+        id="rel-uno-1",
+        version="2.0.0",
+        mcu_family="arduino_uno",
+        target_boards=["atmega328p"],
+        file_path="/nonexistent/uno_demo.hex",
+        file_size=512,
+        sha256="a" * 64,
+    )
+    device = Device(
+        device_id="uno-001",
+        name="Uno 001",
+        mcu_family="arduino_uno",
+        board_variant="atmega328p",
+        serial_port="/dev/ttyUSB0",
+    )
+    job = DeploymentJob(
+        id="job-uno-001",
+        device_id="uno-001",
+        release_id="rel-uno-1",
+        target_version="2.0.0",
+        state="preflight",
+    )
+
+    stages = []
+
+    async def cb(stage, details=None, failure_reason=None):
+        stages.append(stage)
+
+    with (
+        patch.object(arduino_adapter, "discover_serial_ports", return_value=["/dev/ttyUSB0"]),
+        patch.object(serial_bridge, "pause_port", new_callable=AsyncMock) as mock_pause,
+        patch.object(serial_bridge, "resume_port", new_callable=MagicMock) as mock_resume,
+    ):
+        ok = await arduino_adapter.execute_deployment(job, device, release, cb)
+
+    assert ok is True
+    assert stages[-1] == "SUCCESS"
+    mock_pause.assert_awaited_once_with("/dev/ttyUSB0")
+    mock_resume.assert_called_once_with("/dev/ttyUSB0")

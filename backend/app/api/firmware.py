@@ -13,7 +13,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.deps import require_admin, require_operator, require_viewer
 from app.config import settings
-from app.models.deployment import DeploymentJob
+from app.models.deployment import DeploymentAudit, DeploymentJob
 from app.core.exceptions import (
     DuplicateResourceError,
     FirmwareNotFoundError,
@@ -268,10 +268,18 @@ async def delete_release(
     if not release:
         raise FirmwareNotFoundError(release_id)
 
-    # Delete any related deployment jobs to prevent foreign key errors
-    await db.execute(
-        delete(DeploymentJob).where(DeploymentJob.release_id == release_id)
+    # Delete related deployment audit logs and deployment jobs to prevent foreign key errors
+    job_ids_res = await db.execute(
+        select(DeploymentJob.id).where(DeploymentJob.release_id == release_id)
     )
+    job_ids = list(job_ids_res.scalars().all())
+    if job_ids:
+        await db.execute(
+            delete(DeploymentAudit).where(DeploymentAudit.deployment_id.in_(job_ids))
+        )
+        await db.execute(
+            delete(DeploymentJob).where(DeploymentJob.id.in_(job_ids))
+        )
 
     # Remove underlying binary file if present
     try:

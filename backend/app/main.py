@@ -5,8 +5,9 @@ import logging
 from contextlib import asynccontextmanager
 from pathlib import Path
 
-from fastapi import FastAPI, WebSocket, WebSocketDisconnect
+from fastapi import FastAPI, HTTPException, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 from slowapi import _rate_limit_exceeded_handler
 from slowapi.errors import RateLimitExceeded
@@ -69,6 +70,9 @@ async def lifespan(app: FastAPI):
 
     # Start MQTT client
     mqtt_client.start(loop)
+
+    # Reconcile any active deployments interrupted by prior crash/reboot
+    await deployment_service.reconcile_stale_jobs()
 
     # Start deployment queue worker
     deployment_service.start_worker()
@@ -148,10 +152,27 @@ def create_app() -> FastAPI:
         except Exception:
             await ws_manager.disconnect(websocket)
 
-    # Mount frontend dist if built
-    dist_dir = Path(__file__).resolve().parent.parent.parent / "frontend" / "dist"
+    # Mount frontend dist if built (with SPA client-route fallback for port 8000 access)
+    dist_dir = (Path(__file__).resolve().parent.parent.parent / "frontend" / "dist").resolve()
+    index_file = dist_dir / "index.html"
     if dist_dir.exists() and dist_dir.is_dir():
-        app.mount("/", StaticFiles(directory=str(dist_dir), html=True), name="frontend")
+        assets_dir = dist_dir / "assets"
+        if assets_dir.exists() and assets_dir.is_dir():
+            app.mount("/assets", StaticFiles(directory=str(assets_dir)), name="frontend-assets")
+
+        @app.get("/{full_path:path}", include_in_schema=False)
+        async def serve_spa(full_path: str):
+            if full_path.startswith("api/") or full_path == "api" or full_path in ("ws", "api/ws"):
+                raise HTTPException(status_code=404, detail="Not Found")
+
+            if full_path:
+                candidate = (dist_dir / full_path).resolve()
+                if candidate.is_relative_to(dist_dir) and candidate.is_file():
+                    return FileResponse(str(candidate))
+
+            if index_file.is_file():
+                return FileResponse(str(index_file))
+            raise HTTPException(status_code=404, detail="Frontend bundle not found")
 
     return app
 

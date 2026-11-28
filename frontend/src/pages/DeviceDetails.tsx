@@ -66,7 +66,7 @@ export const DeviceDetails: React.FC = () => {
     setSavingPort(true);
     try {
       const updated = await api.devices.update(device.device_id, {
-        serial_port: portInput.trim() || undefined,
+        serial_port: (portInput.trim() || null) as any,
       });
       setDevice(updated);
       setEditingPort(false);

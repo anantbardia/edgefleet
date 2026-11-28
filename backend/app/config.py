@@ -31,6 +31,19 @@ class Settings(BaseSettings):
     DEBUG: bool = True
     LOG_LEVEL: str = "INFO"
 
+    @field_validator("DEBUG", mode="before")
+    @classmethod
+    def parse_debug_flag(cls, v):
+        if isinstance(v, bool):
+            return v
+        if isinstance(v, str):
+            norm = v.strip().lower()
+            if norm in ("1", "true", "yes", "on", "debug", "dev", "development"):
+                return True
+            if norm in ("0", "false", "no", "off", "release", "prod", "production", ""):
+                return False
+        return bool(v)
+
     # ── Database ─────────────────────────────────────────────────────────
     DATABASE_URL: str = "sqlite+aiosqlite:///./edgefleet.db"
 
@@ -69,6 +82,10 @@ class Settings(BaseSettings):
     # ── Firmware Storage ─────────────────────────────────────────────────
     FIRMWARE_STORAGE_PATH: str = "./firmware_storage"
     MAX_UPLOAD_SIZE_MB: int = 16
+
+    # ── Gateway Network (for ESP32 OTA URLs) ─────────────────────────────
+    GATEWAY_BASE_URL: str = ""
+    GATEWAY_HOST: str = ""
 
     # ── CORS ─────────────────────────────────────────────────────────────
     CORS_ORIGINS: str = "http://localhost:5173,http://localhost:3000"
@@ -112,7 +129,13 @@ class Settings(BaseSettings):
     @property
     def firmware_storage(self) -> Path:
         """Resolved firmware storage path."""
-        p = Path(self.FIRMWARE_STORAGE_PATH)
+        raw = Path(self.FIRMWARE_STORAGE_PATH)
+        if not raw.is_absolute() and self.FIRMWARE_STORAGE_PATH in ("./firmware_storage", "firmware_storage"):
+            if (_PROJECT_ROOT / "firmware_storage").exists():
+                raw = _PROJECT_ROOT / "firmware_storage"
+            else:
+                raw = _BACKEND_DIR / "firmware_storage"
+        p = raw.resolve()
         p.mkdir(parents=True, exist_ok=True)
         return p
 

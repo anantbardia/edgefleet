@@ -81,7 +81,11 @@ class ESP32OTAAdapter(BaseDeviceAdapter):
                             s.connect(("8.8.8.8", 80))
                             host = s.getsockname()[0]
                     except Exception:
-                        host = "10.162.65.199"
+                        try:
+                            import socket
+                            host = socket.gethostbyname(socket.gethostname())
+                        except Exception:
+                            host = "127.0.0.1"
                 gateway_base = f"http://{host}"
             firmware_url = f"{gateway_base}/api/firmware/{release.id}/download"
 

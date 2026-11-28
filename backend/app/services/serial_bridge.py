@@ -24,6 +24,27 @@ class SerialTelemetryBridge:
         self._running = False
         self._task: Optional[asyncio.Task] = None
         self._current_port: Optional[str] = None
+        self._active_port: Optional[str] = None
+        self._paused_ports: set[str] = set()
+        self._port_released_event = asyncio.Event()
+        self._port_released_event.set()
+
+    async def pause_port(self, port: str, timeout: float = 3.0) -> None:
+        """Pause telemetry reading on a port and wait until its OS serial handle is closed."""
+        normalized = port.strip()
+        self._paused_ports.add(normalized)
+        if self._active_port == normalized:
+            logger.info("Pause requested on %s; waiting for serial handle release...", normalized)
+            try:
+                await asyncio.wait_for(self._port_released_event.wait(), timeout=timeout)
+            except asyncio.TimeoutError:
+                logger.warning("Timed out waiting for serial bridge to release %s", normalized)
+            # Allow OS serial driver a brief settling window before avrdude/esptool opens port
+            await asyncio.sleep(0.15)
+
+    def resume_port(self, port: str) -> None:
+        """Resume telemetry reading on a previously paused port."""
+        self._paused_ports.discard(port.strip())
 
     def start(self, port: Optional[str] = None):
         """Start reading telemetry from specified port or auto-detected ESP port."""
@@ -43,7 +64,12 @@ class SerialTelemetryBridge:
 
     async def _read_loop(self):
         """Main non-blocking async serial reading loop."""
-        import serial
+        try:
+            import serial
+        except ImportError:
+            logger.warning("pyserial not installed; serial telemetry bridge disabled.")
+            self._running = False
+            return
 
         baud = settings.ESP32_SERIAL_TELEMETRY_BAUD
 
@@ -51,39 +77,48 @@ class SerialTelemetryBridge:
             target_port = self._current_port
             if not target_port:
                 ports = list_available_ports()
-                candidates = [p["port"] for p in ports if p.get("is_esp_candidate") or p.get("is_arduino_candidate")] or [p["port"] for p in ports]
-                if candidates:
-                    target_port = candidates[0]
+                usb_ports = [
+                    p for p in ports
+                    if not p["port"].startswith(("/dev/ttyAMA", "/dev/ttyS"))
+                ]
+                candidates = [
+                    p["port"] for p in usb_ports
+                    if p.get("is_esp_candidate") or p.get("is_arduino_candidate")
+                ] or [p["port"] for p in usb_ports]
+                available_unpaused = [c for c in candidates if c.strip() not in self._paused_ports]
+                if available_unpaused:
+                    target_port = available_unpaused[0]
 
             if not target_port:
-                # No ports connected yet, retry in 3 seconds
-                await asyncio.sleep(3.0)
+                # No unpaused ports connected yet, retry in 2 seconds
+                await asyncio.sleep(2.0)
                 continue
 
-            port_lock = get_port_lock(target_port)
+            normalized_port = target_port.strip()
+            port_lock = get_port_lock(normalized_port)
 
-            # Only read when port is not locked by an active flash operation
-            if port_lock.locked():
-                await asyncio.sleep(1.0)
+            # Only read when port is not locked or paused by an active flash operation
+            if port_lock.locked() or normalized_port in self._paused_ports:
+                await asyncio.sleep(0.5)
                 continue
 
+            ser = None
             try:
-                # Open serial port in non-blocking mode
-                ser = serial.Serial(target_port, baud, timeout=1.0)
-                logger.info("Connected to serial port %s at %d baud for telemetry ingestion", target_port, baud)
+                # Open serial port with short read timeout so pause/flash handoff is fast (<300ms)
+                ser = serial.Serial(normalized_port, baud, timeout=0.25)
+                self._active_port = normalized_port
+                self._port_released_event.clear()
+                logger.info("Connected to serial port %s at %d baud for telemetry ingestion", normalized_port, baud)
 
                 while self._running:
-                    # If flashing starts, release the serial port so esptool/avrdude can flash
-                    if port_lock.locked():
-                        logger.info("Flash lock requested on %s, pausing serial telemetry reader", target_port)
-                        ser.close()
-                        await asyncio.sleep(2.0)
+                    # If flashing starts, release the serial port immediately so esptool/avrdude can flash
+                    if port_lock.locked() or normalized_port in self._paused_ports:
+                        logger.info("Flash lock/pause requested on %s, releasing serial port", normalized_port)
                         break
 
                     # Read a line from serial (in thread pool to prevent blocking asyncio loop)
                     line_bytes = await asyncio.to_thread(ser.readline)
                     if not line_bytes:
-                        await asyncio.sleep(0.1)
                         continue
 
                     line_str = line_bytes.decode("utf-8", errors="replace").strip()
@@ -110,7 +145,7 @@ class SerialTelemetryBridge:
                                             mcu_family=mcu,
                                             board_variant="ATmega328P" if "uno" in device_id.lower() else "ESP32",
                                             firmware_version=fw_ver,
-                                            serial_port=target_port,
+                                            serial_port=normalized_port,
                                             is_online=True,
                                             last_seen=now,
                                         )
@@ -119,7 +154,7 @@ class SerialTelemetryBridge:
                                     else:
                                         dev.is_online = True
                                         dev.last_seen = now
-                                        dev.serial_port = target_port
+                                        dev.serial_port = normalized_port
                                         await db.commit()
 
                                     # Extract metrics
@@ -140,13 +175,22 @@ class SerialTelemetryBridge:
                         except Exception as exc:
                             logger.warning("Error ingesting serial telemetry: %s", exc)
 
-                if ser.is_open:
-                    ser.close()
-
             except Exception as exc:
                 # Could be device unplugged or port inaccessible
-                logger.debug("Serial port %s disconnected or inaccessible: %s", target_port, exc)
-                await asyncio.sleep(3.0)
+                logger.debug("Serial port %s disconnected or inaccessible: %s", normalized_port, exc)
+                await asyncio.sleep(2.0)
+            finally:
+                if ser is not None:
+                    try:
+                        if ser.is_open:
+                            ser.close()
+                    except Exception:
+                        pass
+                if self._active_port == normalized_port:
+                    self._active_port = None
+                self._port_released_event.set()
+                if normalized_port in self._paused_ports or port_lock.locked():
+                    await asyncio.sleep(0.5)
 
 
 serial_bridge = SerialTelemetryBridge()

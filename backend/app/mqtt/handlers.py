@@ -33,12 +33,15 @@ async def handle_telemetry(device_id: str, payload: Dict[str, Any]):
                 ts = datetime.now(timezone.utc)
 
         async with async_session_factory() as db:
-            # Check device exists (support alias between esp32-s3-01 and esp32-c3-01)
-            target_ids = [device_id]
-            if device_id in ("esp32-s3-01", "esp32-c3-01"):
-                target_ids = ["esp32-c3-01", "esp32-s3-01"]
-            res = await db.execute(select(Device).where(Device.device_id.in_(target_ids)))
-            dev = res.scalar_one_or_none()
+            # Prefer exact device_id match; fall back to known alias without MultipleResultsFound
+            res = await db.execute(select(Device).where(Device.device_id == device_id))
+            dev = res.scalars().first()
+            if not dev and device_id in ("esp32-s3-01", "esp32-c3-01", "esp32-c3-mini"):
+                alias_res = await db.execute(
+                    select(Device).where(Device.device_id.in_(["esp32-c3-mini", "esp32-c3-01", "esp32-s3-01"]))
+                )
+                dev = alias_res.scalars().first()
+
             if not dev:
                 logger.warning("Received telemetry for unregistered device: %s. Auto-registering.", device_id)
                 mcu = "esp32" if "esp32" in device_id.lower() else "arduino_uno"
@@ -56,7 +59,7 @@ async def handle_telemetry(device_id: str, payload: Dict[str, Any]):
 
             await telemetry_service.ingest_reading(
                 db=db,
-                device_id=device_id,
+                device_id=dev.device_id,
                 readings=readings,
                 schema_version=schema_version,
                 firmware_version=firmware_version,
@@ -79,14 +82,34 @@ async def handle_status(device_id: str, payload: Dict[str, Any]):
         reset_reason = payload.get("reset_reason")
 
         async with async_session_factory() as db:
-            target_ids = [device_id]
-            if device_id in ("esp32-s3-01", "esp32-c3-01", "esp32-c3-mini"):
-                target_ids = ["esp32-c3-mini", "esp32-c3-01", "esp32-s3-01"]
-            res = await db.execute(select(Device).where(Device.device_id.in_(target_ids)))
-            dev = res.scalar_one_or_none()
+            res = await db.execute(select(Device).where(Device.device_id == device_id))
+            dev = res.scalars().first()
+            if not dev and device_id in ("esp32-s3-01", "esp32-c3-01", "esp32-c3-mini"):
+                alias_res = await db.execute(
+                    select(Device).where(Device.device_id.in_(["esp32-c3-mini", "esp32-c3-01", "esp32-s3-01"]))
+                )
+                dev = alias_res.scalars().first()
             if not dev:
-                logger.warning("Status report for unregistered device: %s", device_id)
-                return
+                if is_online:
+                    logger.info("Online status from unregistered device %s. Auto-registering.", device_id)
+                    mcu = "esp32" if "esp32" in device_id.lower() else "arduino_uno"
+                    dev = Device(
+                        device_id=device_id,
+                        name=device_id,
+                        mcu_family=mcu,
+                        board_variant=str(board_var) if board_var else ("ESP32-C3" if mcu == "esp32" else "ATmega328P"),
+                        firmware_version=str(fw_ver) if fw_ver else "1.0.0",
+                        ip_address=str(ip_addr) if ip_addr else None,
+                        uptime_seconds=int(uptime) if uptime is not None else None,
+                        is_online=True,
+                        last_seen=datetime.now(timezone.utc),
+                    )
+                    db.add(dev)
+                    await db.commit()
+                    await db.refresh(dev)
+                else:
+                    logger.warning("Status report for unregistered device: %s", device_id)
+                    return
 
             update_fields: Dict[str, Any] = {
                 "is_online": is_online,
@@ -115,13 +138,13 @@ async def handle_status(device_id: str, payload: Dict[str, Any]):
                     db=db,
                     alert_type="unexpected_reboot",
                     severity="warning",
-                    message=f"Device {device_id} rebooted unexpectedly with reason: {reset_reason}",
-                    device_id=device_id,
+                    message=f"Device {dev.device_id} rebooted unexpectedly with reason: {reset_reason}",
+                    device_id=dev.device_id,
                 )
 
             # Broadcast status update
             await ws_manager.broadcast_device_status(
-                device_id=device_id,
+                device_id=dev.device_id,
                 is_online=is_online,
                 uptime_seconds=uptime,
                 ip_address=ip_addr,

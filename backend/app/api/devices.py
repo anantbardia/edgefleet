@@ -3,13 +3,16 @@
 from math import ceil
 
 from fastapi import APIRouter, Depends, Query
-from sqlalchemy import func, select, or_
+from sqlalchemy import delete, func, select, or_
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.deps import require_admin, require_operator, require_viewer
 from app.core.exceptions import DeviceNotFoundError, DuplicateResourceError
 from app.database.session import get_db
+from app.models.alert import Alert
+from app.models.deployment import DeploymentAudit, DeploymentJob
 from app.models.device import Device
+from app.models.telemetry import TelemetryReading
 from app.models.user import User
 from app.schemas.common import PaginatedResponse
 from app.schemas.device import DeviceCreate, DeviceResponse, DeviceSummary, DeviceUpdate
@@ -200,5 +203,18 @@ async def delete_device(
     device = result.scalar_one_or_none()
     if not device:
         raise DeviceNotFoundError(device_id)
+
+    # Cascade delete dependent records to avoid FK constraint violations
+    job_ids_res = await db.execute(
+        select(DeploymentJob.id).where(DeploymentJob.device_id == device.id)
+    )
+    job_ids = list(job_ids_res.scalars().all())
+    if job_ids:
+        await db.execute(delete(DeploymentAudit).where(DeploymentAudit.deployment_id.in_(job_ids)))
+        await db.execute(delete(DeploymentJob).where(DeploymentJob.id.in_(job_ids)))
+    await db.execute(delete(TelemetryReading).where(TelemetryReading.device_id == device.id))
+    await db.execute(
+        delete(Alert).where((Alert.device_id == device.id) | (Alert.device_id == device.device_id))
+    )
 
     await db.delete(device)

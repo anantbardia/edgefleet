@@ -50,3 +50,29 @@ async def test_handle_status_offline_lwt(db_session: AsyncSession, test_esp32_de
     )
     is_online = res.scalar_one()
     assert is_online is False
+
+
+@pytest.mark.asyncio
+async def test_handle_status_and_telemetry_multiple_aliases_no_crash(db_session: AsyncSession):
+    """Regression test: multiple ESP32 alias rows must not cause MultipleResultsFound."""
+    d1 = Device(device_id="esp32-c3-mini", name="Mini", mcu_family="esp32", board_variant="ESP32-C3", is_online=False)
+    d2 = Device(device_id="esp32-c3-01", name="C3-01", mcu_family="esp32", board_variant="ESP32-C3", is_online=False)
+    db_session.add_all([d1, d2])
+    await db_session.commit()
+
+    await handlers.handle_status("esp32-c3-mini", {"status": "online", "ip_address": "10.25.24.209", "firmware_version": "1.1.0"})
+    await handlers.handle_telemetry("esp32-c3-mini", {"firmware_version": "1.1.0", "readings": {"temperature": 31.5}})
+
+    db_session.expire_all()
+    res = await db_session.execute(select(Device).where(Device.device_id == "esp32-c3-mini"))
+    updated = res.scalar_one()
+    assert updated.is_online is True
+    assert updated.ip_address == "10.25.24.209"
+    assert updated.firmware_version == "1.1.0"
+
+    # Also verify brand-new device auto-registers on online status
+    await handlers.handle_status("esp32-brand-new", {"status": "online", "firmware_version": "1.0.0"})
+    new_res = await db_session.execute(select(Device).where(Device.device_id == "esp32-brand-new"))
+    new_dev = new_res.scalar_one_or_none()
+    assert new_dev is not None
+    assert new_dev.is_online is True

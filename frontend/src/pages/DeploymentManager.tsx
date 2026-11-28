@@ -78,9 +78,22 @@ export const DeploymentManager: React.FC = () => {
 
     // Listen to real-time deployment updates
     const unsub = subscribe('deployment_update', (msg) => {
+      const normalizedState = typeof msg.state === 'string' ? msg.state.toLowerCase() : msg.state;
       setDeployments((prev) =>
-        prev.map((d) => (d.id === msg.deployment_id ? { ...d, state: msg.state, progress_details: msg.details } : d))
+        prev.map((d) =>
+          d.id === msg.deployment_id
+            ? {
+                ...d,
+                state: normalizedState,
+                progress_details: msg.details ? { ...(d.progress_details || {}), ...msg.details } : d.progress_details,
+                failure_reason: msg.failure_reason ?? d.failure_reason,
+              }
+            : d
+        )
       );
+      if (['success', 'failed', 'cancelled', 'recovery_required'].includes(normalizedState)) {
+        loadData();
+      }
     });
 
     return unsub;

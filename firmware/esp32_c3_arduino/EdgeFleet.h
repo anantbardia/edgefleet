@@ -73,6 +73,9 @@ public:
 
     _mqttClient.setServer(_gatewayHost.c_str(), _mqttPort);
     _mqttClient.setCallback(_mqttCallback);
+    // Increase MQTT packet buffer from PubSubClient's 256-byte default so ~370-byte OTA commands are not dropped
+    _mqttClient.setBufferSize(1024);
+    _mqttClient.setKeepAlive(60);
 
     connectWiFi();
     connectMQTT();
@@ -124,7 +127,10 @@ public:
   }
 
   void emitOtaStatus(const char* depId, const char* stage, const char* status, const char* err = nullptr) {
-    char buf[384];
+    if (!_mqttClient.connected() && WiFi.status() == WL_CONNECTED) {
+      connectMQTT();
+    }
+    char buf[512];
     if (err) {
       snprintf(buf, sizeof(buf),
         "{\"schema_version\":\"1.0\",\"device_id\":\"%s\",\"deployment_id\":\"%s\","
@@ -138,6 +144,7 @@ public:
     }
     Serial.printf("[EdgeFleet OTA] %s -> %s\n", stage, status);
     _mqttClient.publish(_topicUpdateStatus.c_str(), buf, false);
+    _mqttClient.loop();
   }
 
   void performOTA(String downloadUrl, String deploymentId) {
@@ -199,25 +206,32 @@ public:
     ESP.restart();
   }
 
+  String _extractJsonString(const String& json, const String& key) {
+    String token = "\"" + key + "\"";
+    int keyIdx = json.indexOf(token);
+    if (keyIdx < 0) return "";
+    int colonIdx = json.indexOf(":", keyIdx + token.length());
+    if (colonIdx < 0) return "";
+    int valStart = json.indexOf("\"", colonIdx + 1);
+    if (valStart < 0) return "";
+    valStart += 1;
+    int valEnd = json.indexOf("\"", valStart);
+    if (valEnd < 0) return "";
+    return json.substring(valStart, valEnd);
+  }
+
   void handleMqttMessage(char* topic, byte* payload, unsigned int length) {
     String message;
+    message.reserve(length + 1);
     for (unsigned int i = 0; i < length; i++) message += (char)payload[i];
 
     Serial.printf("[MQTT Inbound] Topic: %s\nPayload: %s\n", topic, message.c_str());
 
     if (message.indexOf("\"ota_update\"") >= 0) {
-      int urlIdx = message.indexOf("\"firmware_url\"");
-      int depIdx = message.indexOf("\"deployment_id\"");
+      String firmwareUrl = _extractJsonString(message, "firmware_url");
+      String depId = _extractJsonString(message, "deployment_id");
 
-      if (urlIdx > 0 && depIdx > 0) {
-        int urlStart = message.indexOf("\"", urlIdx + 15) + 1;
-        int urlEnd   = message.indexOf("\"", urlStart);
-        String firmwareUrl = message.substring(urlStart, urlEnd);
-
-        int depStart = message.indexOf("\"", depIdx + 16) + 1;
-        int depEnd   = message.indexOf("\"", depStart);
-        String depId = message.substring(depStart, depEnd);
-
+      if (firmwareUrl.length() > 0 && depId.length() > 0) {
         if (firmwareUrl.startsWith("/")) {
           firmwareUrl = "http://" + _gatewayHost + firmwareUrl;
         }

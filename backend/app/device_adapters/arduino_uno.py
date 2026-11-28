@@ -10,6 +10,7 @@ from typing import Any, Dict, List, Tuple
 
 from app.config import settings
 from app.device_adapters.base import BaseDeviceAdapter, ProgressCallback
+from app.device_adapters.serial_manager import get_port_lock, list_available_ports
 from app.models.deployment import DeploymentJob
 from app.models.device import Device
 from app.models.firmware import FirmwareRelease
@@ -22,15 +23,17 @@ class ArduinoUnoAdapter(BaseDeviceAdapter):
 
     mcu_family = "arduino_uno"
 
-    def __init__(self):
-        self._serial_lock = asyncio.Lock()
-
     def discover_serial_ports(self) -> List[str]:
         """Find available USB serial devices matching configured patterns."""
         patterns = [p.strip() for p in settings.ARDUINO_SERIAL_PORT_PATTERNS.split(",")]
         ports = []
         for pat in patterns:
             ports.extend(glob.glob(pat))
+
+        # Also include Arduino/CH340 ports discovered by pyserial
+        for info in list_available_ports():
+            if info.get("is_arduino_candidate"):
+                ports.append(info["port"])
 
         # Windows COM port fallback detection if on Windows
         if sys.platform == "win32" and not ports:
@@ -76,23 +79,35 @@ class ArduinoUnoAdapter(BaseDeviceAdapter):
         release: FirmwareRelease,
         on_progress: ProgressCallback,
     ) -> bool:
-        async with self._serial_lock:
+        from app.services.serial_bridge import serial_bridge
+
+        # Determine serial port with automatic fallback if configured port isn't connected
+        discovered = self.discover_serial_ports()
+        serial_port = device.serial_port or (device.metadata_extra.get("serial_port") if device.metadata_extra else None)
+        if serial_port and discovered and serial_port not in discovered:
+            logger.warning(
+                "Configured serial port '%s' not found; falling back to detected port '%s'",
+                serial_port,
+                discovered[0],
+            )
+            serial_port = discovered[0]
+        elif not serial_port:
+            if discovered:
+                serial_port = discovered[0]
+            else:
+                serial_port = "/dev/ttyUSB0" if os.path.exists("/dev/ttyUSB0") else "/dev/ttyACM0"
+
+        port_lock = get_port_lock(serial_port)
+
+        async with port_lock:
+            await serial_bridge.pause_port(serial_port)
             try:
                 # 1. TRANSFERRING
                 await on_progress(
                     "TRANSFERRING",
-                    {"detail": f"Preparing hex image for {device.device_id}", "file": release.file_path},
+                    {"detail": f"Preparing hex image for {device.device_id}", "file": release.file_path, "port": serial_port},
                     None,
                 )
-
-                # Determine serial port
-                serial_port = device.serial_port or (device.metadata_extra.get("serial_port") if device.metadata_extra else None)
-                if not serial_port:
-                    discovered = self.discover_serial_ports()
-                    if discovered:
-                        serial_port = discovered[0]
-                    else:
-                        serial_port = "/dev/ttyUSB0" if os.path.exists("/dev/ttyUSB0") else "/dev/ttyACM0"
 
                 avrdude_bin = shutil.which(settings.AVRDUDE_PATH) or shutil.which("avrdude")
 
@@ -140,6 +155,7 @@ class ArduinoUnoAdapter(BaseDeviceAdapter):
                     "-U", f"flash:w:{release.file_path}:i",
                 ]
 
+                logger.info("Executing avrdude command: %s", " ".join(cmd))
                 proc = await asyncio.create_subprocess_exec(
                     *cmd,
                     stdout=asyncio.subprocess.PIPE,
@@ -173,6 +189,7 @@ class ArduinoUnoAdapter(BaseDeviceAdapter):
                     {
                         "port": serial_port,
                         "exit_code": proc.returncode,
+                        "final_version": release.version,
                         "verification_evidence": {"bytes_written": release.file_size, "avrdude_verified": True},
                     },
                     None,
@@ -183,6 +200,8 @@ class ArduinoUnoAdapter(BaseDeviceAdapter):
                 logger.exception("Arduino Uno flash error")
                 await on_progress("FAILED", None, str(exc))
                 return False
+            finally:
+                serial_bridge.resume_port(serial_port)
 
     async def cancel_deployment(self, job: DeploymentJob) -> bool:
         # Avrdude flashing cannot be interrupted once flashing started

@@ -1,5 +1,6 @@
 """Database engine and session management."""
 
+from sqlalchemy import event
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 
 from app.config import settings
@@ -9,6 +10,21 @@ engine = create_async_engine(
     echo=settings.DEBUG,
     future=True,
 )
+
+
+@event.listens_for(engine.sync_engine, "connect")
+def _configure_sqlite_pragmas(dbapi_connection, connection_record):
+    """Enable WAL mode and busy timeout on file-backed SQLite connections."""
+    if not settings.DATABASE_URL.startswith("sqlite"):
+        return
+    cursor = dbapi_connection.cursor()
+    try:
+        cursor.execute("PRAGMA busy_timeout=5000")
+        if ":memory:" not in settings.DATABASE_URL and "/?" not in settings.DATABASE_URL:
+            cursor.execute("PRAGMA journal_mode=WAL")
+            cursor.execute("PRAGMA synchronous=NORMAL")
+    finally:
+        cursor.close()
 
 async_session_factory = async_sessionmaker(
     engine,
