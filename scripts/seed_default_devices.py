@@ -1,4 +1,4 @@
-"""Seed default prototype devices (Arduino Uno cable & ESP32-C3 Wi-Fi OTA) and demo firmware."""
+"""Seed default prototype devices (Arduino Uno cable & ESP32-C3 Wi-Fi OTA) and clean demo firmware."""
 
 import asyncio
 import hashlib
@@ -17,16 +17,17 @@ os.chdir(str(project_root))
 backend_path = project_root / "backend"
 sys.path.insert(0, str(backend_path))
 
-from sqlalchemy import select
+from sqlalchemy import delete, select
 from app.config import settings
 from app.database.session import async_session_factory, close_db, init_db
+from app.models.deployment import DeploymentAudit, DeploymentJob
 from app.models.device import Device
 from app.models.firmware import FirmwareRelease
 from app.models.user import User
 
 
 async def seed_default_devices():
-    """Register default Arduino Uno and ESP32-C3 devices and baseline firmware."""
+    """Register default Arduino Uno and ESP32-C3 devices and clean demo firmware."""
     print("Checking database schema...")
     await init_db()
 
@@ -42,7 +43,23 @@ async def seed_default_devices():
 
             now = datetime.now(timezone.utc)
 
-            # ── 1. Default Devices ──────────────────────────────────────────────
+            # ── 1. Clear Old Test Firmware Releases & Old Jobs ───────────────────
+            print("Cleaning up old test firmware releases and deployment logs...")
+            await db.execute(delete(DeploymentAudit))
+            await db.execute(delete(DeploymentJob))
+            await db.execute(delete(FirmwareRelease))
+            await db.commit()
+
+            # Clean disk storage of previous test artifacts
+            if storage_dir.exists():
+                for old_f in storage_dir.iterdir():
+                    if old_f.is_file():
+                        try:
+                            old_f.unlink()
+                        except Exception:
+                            pass
+
+            # ── 2. Default Devices ──────────────────────────────────────────────
             default_devices = [
                 Device(
                     id=str(uuid.uuid4()),
@@ -70,7 +87,7 @@ async def seed_default_devices():
                     firmware_version="1.0.0",
                     is_online=False,
                     last_seen=None,
-                    ip_address=None,
+                    ip_address="10.235.58.199",
                     registered_at=now,
                     metadata_extra={"fota": "wi-fi_http_mqtt", "board": "esp32-c3-super-mini"},
                     description="ESP32-C3 SuperMini connected over Wi-Fi with wireless OTA flashing.",
@@ -87,70 +104,76 @@ async def seed_default_devices():
                 else:
                     print(f"[*] Device already exists: {existing.name} ({existing.device_id})")
 
-            # ── 2. Demo Firmware Releases ────────────────────────────────────────
+            # ── 3. Four Clean Production Demo Firmware Releases ─────────────────
             demo_files = [
+                # ESP32-C3 Releases (for Wi-Fi OTA updates)
                 {
-                    "src": project_root / "firmware" / "arduino_uno_firmware.hex",
-                    "dest_name": "arduino_uno_firmware.hex",
-                    "version": "1.0.0",
-                    "mcu_family": "arduino_uno",
-                    "target_boards": ["atmega328p", "*"],
-                    "notes": "Arduino Uno default firmware with onboard LED blink and light/VCC sensor telemetry stream.",
-                },
-                {
-                    "src": project_root / "firmware" / "esp32_c3_firmware.bin",
-                    "dest_name": "esp32_c3_firmware.bin",
-                    "version": "1.1.0",
+                    "src": project_root / "firmware" / "esp32_c3_static_led.bin",
+                    "dest_name": "esp32_c3_static_led.bin",
+                    "version": "2.0.0",
                     "mcu_family": "esp32",
                     "target_boards": ["ESP32-C3", "esp32-c3-super-mini", "*"],
-                    "notes": "Wireless Wi-Fi OTA firmware with 500ms LED blink (GPIO 8) and MQTT telemetry.",
+                    "notes": "ESP32-C3 Firmware v2.0.0: Holds onboard blue LED SOLID ON continuously via Wi-Fi OTA.",
+                },
+                {
+                    "src": project_root / "firmware" / "esp32_c3_high_low_high.bin",
+                    "dest_name": "esp32_c3_high_low_high.bin",
+                    "version": "2.1.0",
+                    "mcu_family": "esp32",
+                    "target_boards": ["ESP32-C3", "esp32-c3-super-mini", "*"],
+                    "notes": "ESP32-C3 Firmware v2.1.0: Pulses blue LED in HIGH-LOW-HIGH rhythm via Wi-Fi OTA.",
+                },
+                # Arduino Uno Releases (for USB cable flashing via avrdude)
+                {
+                    "src": project_root / "firmware" / "uno_static_led.hex",
+                    "dest_name": "uno_static_led.hex",
+                    "version": "2.0.0",
+                    "mcu_family": "arduino_uno",
+                    "target_boards": ["atmega328p", "*"],
+                    "notes": "Arduino Uno Firmware v2.0.0: Holds Pin 13 onboard LED SOLID ON + real-time sensor telemetry.",
+                },
+                {
+                    "src": project_root / "firmware" / "uno_high_low_high.hex",
+                    "dest_name": "uno_high_low_high.hex",
+                    "version": "2.1.0",
+                    "mcu_family": "arduino_uno",
+                    "target_boards": ["atmega328p", "*"],
+                    "notes": "Arduino Uno Firmware v2.1.0: Pulses Pin 13 LED in HIGH-LOW-HIGH rhythm + sensor telemetry.",
                 },
             ]
 
             for f_info in demo_files:
                 src_path = f_info["src"]
                 if not src_path.exists():
+                    print(f"[!] Warning: File {src_path} not found.")
                     continue
 
                 content = src_path.read_bytes()
                 sha256 = hashlib.sha256(content).hexdigest()
                 dest_path = storage_dir / f_info["dest_name"]
 
-                # Copy binary into active firmware storage if not there
-                if not dest_path.exists() or dest_path.stat().st_size != len(content):
-                    shutil.copy2(src_path, dest_path)
+                shutil.copy2(src_path, dest_path)
 
-                res = await db.execute(
-                    select(FirmwareRelease).where(
-                        FirmwareRelease.mcu_family == f_info["mcu_family"],
-                        FirmwareRelease.version == f_info["version"],
-                    )
+                rel = FirmwareRelease(
+                    id=str(uuid.uuid4()),
+                    version=f_info["version"],
+                    mcu_family=f_info["mcu_family"],
+                    target_boards=f_info["target_boards"],
+                    file_path=str(dest_path.resolve()),
+                    file_size=len(content),
+                    sha256=sha256,
+                    build_id=f"{f_info['mcu_family']}-{f_info['version']}",
+                    release_notes=f_info["notes"],
+                    is_approved=True,
+                    created_by=admin_id,
+                    original_filename=f_info["dest_name"],
                 )
-                existing_rel = res.scalar_one_or_none()
-                if not existing_rel:
-                    rel = FirmwareRelease(
-                        id=str(uuid.uuid4()),
-                        version=f_info["version"],
-                        mcu_family=f_info["mcu_family"],
-                        target_boards=f_info["target_boards"],
-                        file_path=str(dest_path.resolve()),
-                        file_size=len(content),
-                        sha256=sha256,
-                        build_id=f"demo-{f_info['version']}",
-                        release_notes=f_info["notes"],
-                        is_approved=True,
-                        created_by=admin_id,
-                        original_filename=f_info["dest_name"],
-                    )
-                    db.add(rel)
-                    print(f"[✓] Added approved demo firmware: {f_info['mcu_family']} v{f_info['version']}")
-                else:
-                    # Ensure existing release points to valid file
-                    existing_rel.file_path = str(dest_path.resolve())
-                    existing_rel.is_approved = True
+                db.add(rel)
+                print(f"[✓] Registered clean approved firmware: {f_info['mcu_family']} v{f_info['version']} ({f_info['dest_name']})")
 
             await db.commit()
-            print("Default devices and firmware releases successfully seeded!")
+            print("Successfully cleaned old versions and seeded fresh prototype releases!")
+
     finally:
         await close_db()
 
