@@ -185,6 +185,10 @@ if [[ "$USER_COUNT" == "0" ]]; then
         --password adminpassword123
 fi
 
+# Seed default prototype devices (Arduino Uno & ESP32-C3 Mini) & demo firmware
+echo "Seeding default prototype devices (Arduino Uno cable & ESP32-C3 Mini Wi-Fi OTA)..."
+sudo -u edgefleet "$INSTALL_DIR/.venv/bin/python" "$INSTALL_DIR/scripts/seed_default_devices.py" || true
+
 chown -R edgefleet:edgefleet "$INSTALL_DIR"
 
 echo "[7/8] Installing cloudflared & configuring Mosquitto, Nginx, and Systemd..."

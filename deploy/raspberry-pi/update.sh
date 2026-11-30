@@ -52,6 +52,9 @@ if [[ -f "$INSTALL_DIR/backend/edgefleet.db" ]]; then
 fi
 sudo -u edgefleet "$INSTALL_DIR/.venv/bin/alembic" upgrade head
 
+echo "Ensuring default prototype devices and demo releases exist..."
+sudo -u edgefleet "$INSTALL_DIR/.venv/bin/python" "$INSTALL_DIR/scripts/seed_default_devices.py" || true
+
 echo "[6/6] Syncing service configs, restarting, and verifying health..."
 cp "$INSTALL_DIR/deploy/raspberry-pi/edgefleet-backend.service" /etc/systemd/system/
 cp "$INSTALL_DIR/deploy/raspberry-pi/nginx-edgefleet.conf" /etc/nginx/sites-available/edgefleet.conf

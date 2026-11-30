@@ -6,6 +6,7 @@
 #include <HTTPClient.h>
 #include <Update.h>
 #include <PubSubClient.h>
+#include <ESPmDNS.h>
 
 class EdgeFleetClient {
 private:
@@ -234,6 +235,9 @@ public:
       if (firmwareUrl.length() > 0 && depId.length() > 0) {
         if (firmwareUrl.startsWith("/")) {
           firmwareUrl = "http://" + _gatewayHost + firmwareUrl;
+        } else if (firmwareUrl.indexOf("://127.0.0.1") >= 0 || firmwareUrl.indexOf("://localhost") >= 0) {
+          firmwareUrl.replace("://127.0.0.1", "://" + _gatewayHost);
+          firmwareUrl.replace("://localhost", "://" + _gatewayHost);
         }
 
         Serial.printf("[Command] OTA requested: url=%s depId=%s\n", firmwareUrl.c_str(), depId.c_str());
@@ -257,6 +261,19 @@ public:
 
     if (WiFi.status() == WL_CONNECTED) {
       Serial.printf("\n[Wi-Fi] Connected! Local IP: %s\n", WiFi.localIP().toString().c_str());
+
+      // If gateway host is an mDNS address (.local), resolve it
+      if (_gatewayHost.endsWith(".local")) {
+        if (MDNS.begin(_deviceId.c_str())) {
+          String cleanHost = _gatewayHost.substring(0, _gatewayHost.length() - 6);
+          Serial.printf("[mDNS] Resolving %s.local via mDNS...\n", cleanHost.c_str());
+          IPAddress resolvedIP = MDNS.queryHost(cleanHost);
+          if (resolvedIP != INADDR_NONE) {
+            Serial.printf("[mDNS] Resolved %s.local -> %s\n", cleanHost.c_str(), resolvedIP.toString().c_str());
+            _mqttClient.setServer(resolvedIP, _mqttPort);
+          }
+        }
+      }
     } else {
       Serial.println("\n[Wi-Fi Warning] Could not connect. Retrying...");
     }
