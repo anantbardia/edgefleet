@@ -110,6 +110,33 @@ class SerialTelemetryBridge:
                 self._port_released_event.clear()
                 logger.info("Connected to serial port %s at %d baud for telemetry ingestion", normalized_port, baud)
 
+                # Immediately mark associated cable device (e.g. uno-001) as active upon physical connection
+                try:
+                    async with async_session_factory() as db:
+                        res = await db.execute(
+                            select(Device).where(
+                                (Device.serial_port == normalized_port) |
+                                ((Device.mcu_family == "arduino_uno") & (Device.device_id == "uno-001"))
+                            )
+                        )
+                        cable_dev = res.scalars().first()
+                        if cable_dev:
+                            now = datetime.now(timezone.utc)
+                            cable_dev.is_online = True
+                            cable_dev.last_seen = now
+                            cable_dev.serial_port = normalized_port
+                            await db.commit()
+                            await ws_manager.broadcast_device_status(device_id=cable_dev.device_id, is_online=True)
+                            logger.info("Device %s marked ACTIVE on physical cable connection (%s)", cable_dev.device_id, normalized_port)
+                except Exception as c_exc:
+                    logger.debug("Notice: Initial serial cable device lookup: %s", c_exc)
+
+                # Send query command to trigger immediate response if device is running edgefleet firmware
+                try:
+                    ser.write(b"INFO\n")
+                except Exception:
+                    pass
+
                 while self._running:
                     # If flashing starts, release the serial port immediately so esptool/avrdude can flash
                     if port_lock.locked() or normalized_port in self._paused_ports:
@@ -176,8 +203,19 @@ class SerialTelemetryBridge:
                             logger.warning("Error ingesting serial telemetry: %s", exc)
 
             except Exception as exc:
-                # Could be device unplugged or port inaccessible
+                # Device unplugged or port inaccessible: mark device offline immediately
                 logger.debug("Serial port %s disconnected or inaccessible: %s", normalized_port, exc)
+                try:
+                    async with async_session_factory() as db:
+                        res = await db.execute(select(Device).where(Device.serial_port == normalized_port))
+                        dev = res.scalar_one_or_none()
+                        if dev and dev.is_online:
+                            dev.is_online = False
+                            await db.commit()
+                            await ws_manager.broadcast_device_status(device_id=dev.device_id, is_online=False)
+                            logger.info("Device %s marked OFFLINE on serial cable disconnect (%s)", dev.device_id, normalized_port)
+                except Exception as db_exc:
+                    logger.debug("Notice on serial disconnect cleanup: %s", db_exc)
                 await asyncio.sleep(2.0)
             finally:
                 if ser is not None:
