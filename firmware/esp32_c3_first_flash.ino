@@ -28,8 +28,8 @@ const char* WIFI_SSID     = "host";              // Wi-Fi network name
 const char* WIFI_PASSWORD = "12345678";          // Wi-Fi password
 
 // Raspberry Pi Address:
-// Either use "raspberrypi.local" (mDNS) or your Pi's IP (run `hostname -I` on Pi)
-const char* GATEWAY_HOST  = "raspberrypi.local"; // e.g. "192.168.1.50" or "raspberrypi.local"
+// Set to your Raspberry Pi's IP address (or "raspberrypi.local")
+const char* GATEWAY_HOST  = "192.168.137.2"; // Your Raspberry Pi IP
 const int   MQTT_PORT     = 1883;
 
 // Device & Version identifiers
