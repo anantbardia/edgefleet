@@ -90,16 +90,16 @@ async def seed_default_devices():
             # ── 2. Demo Firmware Releases ────────────────────────────────────────
             demo_files = [
                 {
-                    "src": project_root / "demo_firmware" / "uno_demo_pin9_blink_v2.0.0.hex",
-                    "dest_name": "uno_demo_pin9_blink_v2.0.0.hex",
-                    "version": "2.0.0",
+                    "src": project_root / "firmware" / "arduino_uno_firmware.hex",
+                    "dest_name": "arduino_uno_firmware.hex",
+                    "version": "1.0.0",
                     "mcu_family": "arduino_uno",
                     "target_boards": ["atmega328p", "*"],
-                    "notes": "Pin 9 heartbeat blink + light sensor and internal VCC voltage telemetry stream.",
+                    "notes": "Arduino Uno default firmware with onboard LED blink and light/VCC sensor telemetry stream.",
                 },
                 {
-                    "src": project_root / "demo_firmware" / "esp32_c3_demo_blink_v1.1.0.bin",
-                    "dest_name": "esp32_c3_demo_blink_v1.1.0.bin",
+                    "src": project_root / "firmware" / "esp32_c3_firmware.bin",
+                    "dest_name": "esp32_c3_firmware.bin",
                     "version": "1.1.0",
                     "mcu_family": "esp32",
                     "target_boards": ["ESP32-C3", "esp32-c3-super-mini", "*"],
